@@ -37,7 +37,7 @@ MAX_LAYERS = 8
 B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 # Paste your BotFather token between the quotes. Do not send it in chat or
 # commit/share this file while it contains a real token.
-BOT_TOKEN = "PASTE_YOUR_BOTFATHER_TOKEN_HERE"
+BOT_TOKEN = "9270134395:AAH9TPdbl8UP8V_wXODTfhmh5wgYjMoLWhk"
 
 logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
