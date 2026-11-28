@@ -37,7 +37,7 @@ MAX_LAYERS = 8
 B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 # Paste your BotFather token between the quotes. Do not send it in chat or
 # commit/share this file while it contains a real token.
-BOT_TOKEN = "9270134395:AAH9TPdbl8UP8V_wXODTfhmh5wgYjMoLWhk"
+BOT_TOKEN = "PASTE_YOUR_BOTFATHER_TOKEN_HERE"
 
 logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -56,24 +56,62 @@ class DecodeResult:
     partial: bool = False
 
 
-def _quoted_value(source: str, name: str) -> Optional[str]:
-    """Read a simple quoted JS assignment without eval/JS execution."""
-    match = re.search(rf"\b{re.escape(name)}\s*=\s*(['\"])", source)
-    if not match:
+def _parse_js_string(source: str, start: int) -> Optional[tuple[str, int]]:
+    """Parse one quoted JavaScript string literal without executing JavaScript."""
+    if start >= len(source) or source[start] not in ("'", '"'):
         return None
-    quote = match.group(1)
-    i = match.end()
+    quote = source[start]
+    i = start + 1
     out: list[str] = []
     while i < len(source):
         char = source[i]
         if char == quote:
-            return "".join(out)
+            return "".join(out), i + 1
         if char == "\\" and i + 1 < len(source):
             nxt = source[i + 1]
             escapes = {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f"}
             if nxt in escapes:
                 out.append(escapes[nxt])
                 i += 2
+                continue
+            if nxt == "\n":
+                i += 2
+                continue
+            if nxt == "\r":
+                i += 3 if source[i + 2:i + 3] == "\n" else 2
+                continue
+            if nxt == "x" and re.match(r"[0-9a-fA-F]{2}", source[i + 2:i + 4]):
+                out.append(chr(int(source[i + 2:i + 4], 16)))
+                i += 4
+                continue
+            if nxt == "u":
+                if i + 2 < len(source) and source[i + 2] == "{":
+                    close = source.find("}", i + 3)
+                    if close < 0:
+                        return None
+                    digits = source[i + 3:close]
+                    if not re.fullmatch(r"[0-9a-fA-F]{1,6}", digits):
+                        return None
+                    codepoint = int(digits, 16)
+                    if codepoint > 0x10FFFF:
+                        return None
+                    out.append(chr(codepoint))
+                    i = close + 1
+                    continue
+                digits = source[i + 2:i + 6]
+                if not re.fullmatch(r"[0-9a-fA-F]{4}", digits):
+                    return None
+                codepoint = int(digits, 16)
+                i += 6
+                # Combine escaped UTF-16 surrogate pairs into one Python code point.
+                if 0xD800 <= codepoint <= 0xDBFF and source[i:i + 2] == "\\u":
+                    low_digits = source[i + 2:i + 6]
+                    if re.fullmatch(r"[0-9a-fA-F]{4}", low_digits):
+                        low = int(low_digits, 16)
+                        if 0xDC00 <= low <= 0xDFFF:
+                            codepoint = 0x10000 + ((codepoint - 0xD800) << 10) + (low - 0xDC00)
+                            i += 6
+                out.append(chr(codepoint))
                 continue
             if nxt in ("\\", "'", '"'):
                 out.append(nxt)
@@ -86,6 +124,15 @@ def _quoted_value(source: str, name: str) -> Optional[str]:
         out.append(char)
         i += 1
     return None
+
+
+def _quoted_value(source: str, name: str) -> Optional[str]:
+    """Read a quoted JS assignment without eval/JS execution."""
+    start = _assignment_start(source, name)
+    if start is None:
+        return None
+    literal = _parse_js_string(source, start + len(source[start:]) - len(source[start:].lstrip()))
+    return literal[0] if literal else None
 
 
 def _assignment_start(source: str, name: str) -> Optional[int]:
@@ -105,16 +152,30 @@ def _string_array(source: str, name: str) -> Optional[list[str]]:
     start = _assignment_start(source, name)
     if start is None:
         return None
-    match = re.match(r"\s*\[([\s\S]*?)\]", source[start:])
-    if not match:
+    cursor = start + len(source[start:]) - len(source[start:].lstrip())
+    if cursor >= len(source) or source[cursor] != "[":
         return None
-    body = match.group(1)
-    # Only accept a comma-separated list of quoted literals; no expressions.
-    items = re.findall(r"(['\"])(.*?)\1\s*(?:,|$)", body, re.S)
-    residual = re.sub(r"(['\"])(.*?)\1\s*(?:,|$)", "", body, flags=re.S)
-    if residual.strip():
+    cursor += 1
+    values: list[str] = []
+    while cursor < len(source):
+        while cursor < len(source) and source[cursor].isspace():
+            cursor += 1
+        if cursor < len(source) and source[cursor] == "]":
+            return values
+        parsed = _parse_js_string(source, cursor)
+        if parsed is None:
+            return None
+        value, cursor = parsed
+        values.append(value)
+        while cursor < len(source) and source[cursor].isspace():
+            cursor += 1
+        if cursor < len(source) and source[cursor] == ",":
+            cursor += 1
+            continue
+        if cursor < len(source) and source[cursor] == "]":
+            return values
         return None
-    return [value for _, value in items]
+    return None
 
 
 def _integer_array(source: str, name: str) -> Optional[list[int]]:
@@ -252,6 +313,12 @@ def decode_html_source(source: str) -> DecodeResult:
     else:
         if _decode_emoji_layer(current) is not None:
             partial = True
+
+    if steps and not re.search(r"<!doctype\s+html|<html\b|<(?:head|body)\b", current, re.I):
+        warnings.append("Decoded payload did not look like HTML; original source was kept to avoid corrupted output.")
+        current = source
+        steps.clear()
+        partial = True
 
     if current != source and _has_external_url(current):
         warnings.append("Decoded HTML contains external URLs; they were not contacted.")
